@@ -64,8 +64,10 @@ fn pane_alive(client: &Client, pane: &str) -> bool {
 
 pub fn presence(client: &Client, rec: &Record, lane: &Lane) -> Presence {
     let pane = lane.pane_id.as_deref().is_some_and(|p| pane_alive(client, p));
+    // A judge runs in the race's cwd even when the racers have worktrees.
+    let own = lane.worktree.is_some() || lane.branch.is_some();
     let place = match &rec.repo {
-        Some(repo) if rec.worktrees() => {
+        Some(repo) if rec.worktrees() && own => {
             if lane.worktree.as_deref().is_some_and(|p| std::path::Path::new(p).exists()) {
                 Place::Worktree
             } else if lane.branch.as_deref().is_some_and(|b| git::branch_exists(repo, b)) {
@@ -269,6 +271,9 @@ impl SettleApp {
                     self.toggle(i);
                 }
             }
+            Key::Char('d') if self.record.lanes[self.sel].role == Role::Judge => {
+                self.message = Some("a judge changes nothing: f shows what it said".into())
+            }
             Key::Char('d') => match self.rows[self.sel].presence.place {
                 Place::Worktree | Place::Branch => return Some(Action::Diff(self.sel)),
                 Place::Shared => self.message = Some("lanes share the cwd: no per-lane diff".into()),
@@ -318,7 +323,12 @@ fn plural(n: usize) -> &'static str {
 
 fn header(app: &SettleApp, inner: usize) -> String {
     let r = &app.record;
-    let n = r.lanes.len();
+    let judges = r.lanes.iter().filter(|l| l.role == Role::Judge).count();
+    let n = r.lanes.len() - judges;
+    let judged = match judges {
+        0 => String::new(),
+        j => format!(" · {j} judge{}", plural(j)),
+    };
     let base = r
         .repo
         .as_ref()
@@ -326,7 +336,7 @@ fn header(app: &SettleApp, inner: usize) -> String {
         .unwrap_or_default();
     let gone = app.losers().len();
     let what = match app.screen {
-        Screen::List => format!("settle race {} · {n} lane{}{base}", r.id, plural(n)),
+        Screen::List => format!("settle race {} · {n} lane{}{judged}{base}", r.id, plural(n)),
         Screen::Confirm if app.dropping => {
             format!("drop race {} · remove {gone} lane{}", r.id, plural(gone))
         }
@@ -344,7 +354,8 @@ fn removal(app: &SettleApp, i: usize) -> (String, &'static str) {
     let row = &app.rows[i];
     // A judge's only change is its verdict.
     if r.lanes[i].role == Role::Judge {
-        return (format!("judge · close its {}, remove its worktree and branch", place_word(r, &r.lanes[i])), DIM);
+        let also = if r.lanes[i].worktree.is_some() { ", remove its worktree and branch" } else { "" };
+        return (format!("judge · close its {}{also}", place_word(r, &r.lanes[i])), DIM);
     }
     if r.isolation == Isolation::Shared || row.stat.is_none() && row.presence.place != Place::Gone {
         return (format!("close its {}", place_word(r, &r.lanes[i])), DIM);
@@ -372,7 +383,12 @@ pub fn render(app: &SettleApp, cols: usize, rows: usize) -> Vec<String> {
                 fit(&format!("    {:<20} {:<16} {:<42} branch", "lane", "finish", "changes"), inner)
             ));
             for (i, (lane, row)) in app.record.lanes.iter().zip(&app.rows).enumerate() {
-                let mark = if app.picked[i] { "[•]" } else { "[ ]" };
+                // A judge can't win: no box to tick.
+                let mark = match (lane.role, app.picked[i]) {
+                    (Role::Judge, _) => "   ",
+                    (_, true) => "[•]",
+                    _ => "[ ]",
+                };
                 let (chg, color) = changes(lane, row);
                 // Columns padded by display width: badges hold wide emoji.
                 let name = pad(&fit(&lane.name, 20), 20);
@@ -811,10 +827,16 @@ mod tests {
         assert_eq!(a.message.as_deref(), Some("judge-claude-1 picks codex-1: smaller and tested"));
         let text = render(&a, 140, 12).join("\n");
         assert!(text.contains("verdict: codex-1, nobody-1"), "{text}");
+        // Counted apart from the lanes, and nothing to tick.
+        assert!(text.contains("2 lanes · 1 judge"), "{text}");
+        let judge = text.lines().find(|l| l.contains("judge-claude-1 ")).unwrap();
+        assert!(!judge.contains("[ ]") && !judge.contains("[•]"), "{judge}");
         // Proposed, not settled: the picks can change, the judge can't win.
         a.handle(Key::Char('3'));
         assert!(a.message.as_deref().unwrap().contains("can't win"));
         assert_eq!(a.winners(), vec![1]);
+        a.handle(Key::Char('d'));
+        assert!(a.message.as_deref().unwrap().contains("changes nothing"));
         // It goes with the losers.
         assert_eq!(a.losers(), vec![0, 2]);
         a.handle(Key::Enter);

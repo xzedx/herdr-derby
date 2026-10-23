@@ -660,7 +660,7 @@ fn start_referee(
     let home = std::env::var("HOME").unwrap_or_default();
     let lane = lanes::plan_referee(role, &kc, &rec.id, &taken, rec.repo.as_ref(), rec.isolation, &home);
     let lane = lanes::Lane { layout: Some(ui.layout), ..lane };
-    // A shared cwd may hold an earlier judge's verdict.
+    // An earlier judge of this race may have left its verdict.
     let _ = std::fs::remove_file(lane.verdict_path(rec));
     let anchor = match ui.layout {
         lanes::Layout::Split => {

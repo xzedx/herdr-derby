@@ -2,11 +2,11 @@
 //! verdict file that settle picks the winners from; a merge lane combines
 //! their work on its own branch, which can then win like any racer.
 //!
-//! The prompt names paths relative to the referee's own directory, so it
-//! can be written before the referee's agent, and with it its name and
-//! worktree, is picked. It is shown in the popup and can be edited there.
+//! The prompt names nothing of the referee's own lane, so it can be
+//! written before the referee's agent, and with it its name and worktree,
+//! is picked. It is shown in the popup and can be edited there.
 
-use crate::lanes::{Lane, Record, Role, VERDICT_FILE};
+use crate::lanes::{verdict_file, Lane, Record, Role};
 use crate::settle::Place;
 
 /// A racer as settle sees it: its finish and where its work is now.
@@ -75,6 +75,7 @@ pub fn prompt(role: Role, rec: &Record, racers: &[Racer]) -> String {
     };
     let lanes = lane_lines(racers, shared);
     let task = rec.prompt.trim();
+    let verdict = verdict_file(&rec.id);
     match role {
         Role::Merge => format!(
             "You are merging Derby race {id} in Herdr. {setup} You did not race.\n\
@@ -94,17 +95,20 @@ pub fn prompt(role: Role, rec: &Record, racers: &[Racer]) -> String {
         ),
         _ => format!(
             "You are judging Derby race {id} in Herdr. {setup} You did not race.\n\
-             Decide which result is best. Finishing first is not winning.\n\n\
+             Decide which result is best. Finishing first is not winning.\n\
+             You only read: leave every file where you run and in the lanes as it is.\n\n\
              The task they were given:\n\"\"\"\n{task}\n\"\"\"\n\n\
              The lanes:\n{lanes}\n\n\
              {read}\n\n\
              {READ_TALK}\n\n\
-             When you have decided, write your verdict as JSON to {VERDICT_FILE} in\n\
-             your current directory, and do not commit it:\n  \
+             When you have decided, write your verdict as JSON to\n  \
+             {verdict}\n\
+             (outside the repo, nothing to commit):\n  \
              {{\"winners\": [\"<lane>\"], \"reason\": \"<one or two sentences>\"}}\n\
              Use lane names from the list. Name more than one winner only if they\n\
              are equally good. Then explain your verdict here.",
             id = rec.id,
+            verdict = verdict.display(),
         ),
     }
 }
@@ -154,7 +158,7 @@ mod tests {
         assert!(p.contains("- claude-1 (claude): ⚠ needs you\n  worktree gone · branch race/x/claude-1"), "{p}");
         assert!(p.contains("git -C <worktree> diff abc123"), "{p}");
         assert!(p.contains("herdr agent read <lane>"), "{p}");
-        assert!(p.contains(".derby-verdict.json"), "{p}");
+        assert!(p.contains("verdicts/x.json"), "{p}");
         assert!(!p.contains("{base}"), "{p}");
         // Commands keep their indent.
         assert!(p.contains("\n  git -C <worktree> status --short\n"), "{p}");
@@ -168,7 +172,7 @@ mod tests {
         let p = prompt(Role::Merge, &rec, &racers(&rec));
         assert!(p.contains("merging Derby race x"), "{p}");
         assert!(p.contains("\n  git -C <worktree> diff abc123 | git apply -3\n"), "{p}");
-        assert!(!p.contains(VERDICT_FILE), "{p}");
+        assert!(!p.contains("verdict"), "{p}");
     }
 
     #[test]

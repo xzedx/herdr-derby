@@ -123,7 +123,8 @@ fn create(client: &Client, shared: &Shared, i: usize, from: Option<From>) -> Res
         (s.record.clone(), s.anchor.clone())
     };
     let lane = &rec.lanes[i];
-    let worktree = rec.worktrees();
+    // A judge in a worktree race runs without one.
+    let worktree = rec.worktrees() && lane.worktree.is_some();
     if worktree {
         git::worktree_add(
             rec.repo.as_ref().unwrap(),

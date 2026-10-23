@@ -225,8 +225,17 @@ pub struct Lane {
     pub layout: Option<Layout>,
 }
 
-/// Where a judge writes its verdict, relative to the directory it runs in.
+/// Where judges from before judges ran without a worktree wrote their
+/// verdict, relative to that worktree.
 pub const VERDICT_FILE: &str = ".derby-verdict.json";
+
+/// Where a race's judge writes its verdict: in the state dir, so judging
+/// leaves the repo alone.
+pub fn verdict_file(race: &str) -> std::path::PathBuf {
+    let dir = state::state_dir().join("verdicts");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{race}.json"))
+}
 
 /// What a judge decided: racer names, and why.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -243,13 +252,11 @@ impl Lane {
         self.layout.unwrap_or(rec.layout)
     }
 
-    /// The directory the lane's agent runs in.
-    pub fn dir<'a>(&'a self, rec: &'a Record) -> &'a str {
-        self.worktree.as_deref().unwrap_or(&rec.cwd)
-    }
-
     pub fn verdict_path(&self, rec: &Record) -> std::path::PathBuf {
-        std::path::Path::new(self.dir(rec)).join(VERDICT_FILE)
+        match &self.worktree {
+            Some(w) => std::path::Path::new(w).join(VERDICT_FILE),
+            None => verdict_file(&rec.id),
+        }
     }
 
     /// The judge's verdict, once it wrote one that parses.
@@ -399,8 +406,9 @@ pub fn plan_lanes(
     lanes
 }
 
-/// A referee lane for race `id`: named after its role, branched from the
-/// race's base like the racers when they have worktrees.
+/// A referee lane for race `id`: named after its role. A merge lane is
+/// branched from the race's base like the racers when they have worktrees;
+/// a judge only reads, so it runs in the race's cwd with no branch.
 pub fn plan_referee(
     role: Role,
     kc: &KindCount,
@@ -413,7 +421,7 @@ pub fn plan_referee(
     let base = format!("{}-{}", role.word(), lane_base(&kc.kind, kc.model.as_deref()));
     Lane {
         role,
-        ..plan_lane(kc, &base, id, taken, repo, isolation, home)
+        ..plan_lane(kc, &base, id, taken, repo, if role == Role::Judge { Isolation::Shared } else { isolation }, home)
     }
 }
 
@@ -609,7 +617,10 @@ mod tests {
         let l = plan_referee(Role::Judge, &opus, "x", &taken, Some(&repo), Isolation::Worktree, "/h");
         assert_eq!(l.name, "judge-claude-opus-2");
         assert_eq!(l.role, Role::Judge);
-        assert_eq!(l.branch.as_deref(), Some("race/x/judge-claude-opus-2"));
+        // A judge only reads: no worktree, no branch.
+        assert_eq!((l.branch, l.worktree), (None, None));
+        let l = plan_referee(Role::Merge, &opus, "x", &[], Some(&repo), Isolation::Worktree, "/h");
+        assert_eq!(l.branch.as_deref(), Some("race/x/merge-claude-opus-1"));
         assert_eq!(l.args, vec!["--model", "opus", "--dangerously-skip-permissions"]);
         let l = plan_referee(Role::Merge, &kc("codex", 1), "x", &[], None, Isolation::Shared, "/h");
         assert_eq!((l.name.as_str(), l.branch), ("merge-codex-1", None));
