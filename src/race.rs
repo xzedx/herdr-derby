@@ -5,7 +5,9 @@
 //! Each target gets its own thread blocked in `agent.prompt` with a wait.
 //! That call has the right semantics built in: it sends the text with the
 //! pane's bracketed-paste mode, insists on seeing the agent start working,
-//! and returns at the first settled state (idle, done or blocked).
+//! and returns at the first settled state (idle, done or blocked). Waits are
+//! polled so a completed Kimi screen can still finish when its Stop hook
+//! never reports idle.
 //!
 //! Blocked is not an end: an agent waiting on an approval gets "needs you"
 //! on its border and one notification, its clock stops, and it is followed
@@ -15,7 +17,7 @@ use crate::rpc::Client;
 use crate::state::trace;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SOURCE: &str = "xzedx.derby";
@@ -26,6 +28,7 @@ const RACE_TIMEOUT_MS: u64 = 3 * 60 * 60 * 1000;
 const LIVE_TTL_MS: u64 = 5_000;
 const FINAL_TTL_MS: u64 = 10 * 60 * 1000;
 const TICK: Duration = Duration::from_secs(1);
+const SCREEN_POLL: Duration = Duration::from_secs(1);
 const NOT_READY_RETRIES: usize = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -228,6 +231,58 @@ fn surely_lost(client: &Client, pane: &str, text: &str) -> bool {
     idle && screen.is_some_and(|s| !on_screen(&s, text))
 }
 
+fn kimi_done_screen(screen: &str) -> bool {
+    let done = screen.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("Worked for ") && line.contains(" · done")
+    });
+    let empty_input = screen.lines().any(|line| {
+        line.trim()
+            .strip_prefix('│')
+            .and_then(|line| line.strip_suffix('│'))
+            .is_some_and(|line| line.trim() == ">")
+    });
+    done && empty_input
+}
+
+/// Kimi 2.6.1 can draw its completed prompt without running the Stop hook.
+/// The lifecycle hook remains authoritative to Herdr, so Derby checks the
+/// same bottom-buffer snapshot while its own wait is still outstanding.
+fn kimi_done_on_screen(client: &Client, pane: &str) -> bool {
+    let working = client.call("agent.get", json!({ "target": pane })).is_ok_and(|v| {
+        v.pointer("/agent/agent").and_then(Value::as_str) == Some("kimi") && status_of(&v) == "working"
+    });
+    working
+        && client
+            .call("agent.read", json!({ "target": pane, "source": "detection" }))
+            .ok()
+            .and_then(|v| v.pointer("/read/text").and_then(Value::as_str).map(String::from))
+            .is_some_and(|screen| kimi_done_screen(&screen))
+}
+
+/// Run the API wait in its own thread: after a screen-only completion the
+/// race can return without changing Herdr's authoritative agent state.
+fn wait_with_kimi_screen<F>(client: &Client, pane: &str, wait: F) -> Result<Option<Value>, String>
+where
+    F: FnOnce() -> Result<Value, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(wait());
+    });
+    loop {
+        match rx.recv_timeout(SCREEN_POLL) {
+            Ok(result) => return result.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if kimi_done_on_screen(client, pane) {
+                    return Ok(None);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("agent wait disconnected".into()),
+        }
+    }
+}
+
 fn notify_blocked(client: &Client, label: &str) {
     let _ = client.call(
         "notification.show",
@@ -245,14 +300,19 @@ fn race_one(client: &Client, slots: &Mutex<Vec<Slot>>, i: usize, text: &str, sta
         (s[i].target.pane_id.clone(), s[i].target.label.clone())
     };
     let prompt = || {
-        client.call(
-            "agent.prompt",
-            json!({
-                "target": pane,
-                "text": text,
-                "wait": { "timeout_ms": RACE_TIMEOUT_MS },
-            }),
-        )
+        let waiting = client.clone();
+        let target = pane.clone();
+        let text = text.to_string();
+        wait_with_kimi_screen(client, &pane, move || {
+            waiting.call(
+                "agent.prompt",
+                json!({
+                    "target": target,
+                    "text": text,
+                    "wait": { "timeout_ms": RACE_TIMEOUT_MS },
+                }),
+            )
+        })
     };
     let mut resp = prompt();
     // Refused before anything was sent, so trying again is safe: a
@@ -284,7 +344,11 @@ fn race_one(client: &Client, slots: &Mutex<Vec<Slot>>, i: usize, text: &str, sta
     let mut notified = false;
     loop {
         let v = match resp {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                trace(&format!("race:kimi-screen-done {pane}"));
+                return Outcome::Finished;
+            }
             Err(e) => return outcome_of_error(e),
         };
         if status_of(&v) != "blocked" {
@@ -313,11 +377,17 @@ fn race_one(client: &Client, slots: &Mutex<Vec<Slot>>, i: usize, text: &str, sta
             }
         }
         resp = match left {
-            Ok(v) if status_of(&v) == "working" => client.call(
-                "agent.wait",
-                json!({ "target": pane, "timeout_ms": RACE_TIMEOUT_MS }),
-            ),
-            r => r,
+            Ok(v) if status_of(&v) == "working" => {
+                let waiting = client.clone();
+                let target = pane.clone();
+                wait_with_kimi_screen(client, &pane, move || {
+                    waiting.call(
+                        "agent.wait",
+                        json!({ "target": target, "timeout_ms": RACE_TIMEOUT_MS }),
+                    )
+                })
+            }
+            r => r.map(Some),
         };
     }
 }
@@ -470,5 +540,14 @@ mod tests {
         let screen = "│ > Add tests for the model\n│   and render modules │";
         assert!(on_screen(screen, "Add tests for the model and render modules"));
         assert!(!on_screen("No session yet — one will be created", "Add tests for the model"));
+    }
+
+    #[test]
+    fn kimi_completion_needs_done_and_an_empty_input() {
+        let done = "  Worked for 3m 8s · done 3:10 PM\n ╭────╮\n │ >  │\n ╰────╯\n Never Ask  K3.1 Pro";
+        assert!(kimi_done_screen(done));
+        assert!(!kimi_done_screen(" ⠹ thinking…\n │ >  │"));
+        assert!(!kimi_done_screen("  Worked for 3s · done 3:18 PM\n │ > next prompt │"));
+        assert!(!kimi_done_screen("  Worked for 3s · done 3:18 PM"));
     }
 }
