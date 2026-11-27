@@ -85,8 +85,18 @@ pub struct Integration {
 pub fn startable(list: Vec<Integration>) -> Vec<String> {
     list.into_iter()
         .filter(|i| i.available && i.state != "not_installed")
-        .map(|i| i.target)
+        .map(|i| start_kind(&i.target))
         .collect()
+}
+
+/// The kind `agent.start` takes for an integration target. They mostly
+/// match, but Herdr names the Antigravity integration `antigravity_cli`
+/// while its agent is `agy` (aliases `antigravity`, `antigravity-cli`).
+fn start_kind(target: &str) -> String {
+    match target {
+        "antigravity_cli" => "agy".into(),
+        t => t.replace('_', "-"),
+    }
 }
 
 pub fn agent_kinds(client: &Client) -> Result<Vec<String>, String> {
@@ -186,9 +196,10 @@ mod tests {
             {"target": "copilot", "available": false, "state": "not_installed"},
             {"target": "kimi", "available": true, "state": "outdated"},
             {"target": "qwen", "available": true, "state": "not_installed"},
+            {"target": "antigravity_cli", "available": true, "state": "current"},
         ]))
         .unwrap();
-        assert_eq!(startable(list), vec!["claude", "kimi"]);
+        assert_eq!(startable(list), vec!["claude", "kimi", "agy"]);
         assert_eq!(workspace_of("w6:t1"), "w6");
     }
 
